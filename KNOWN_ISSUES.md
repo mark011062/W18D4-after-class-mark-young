@@ -1,138 +1,108 @@
-KNOWN_ISSUES.md — Distributed Failure Modes + Mitigations
+# KNOWN_ISSUES.md
+Distributed Training Failure Modes and Mitigations
 
-This document outlines realistic distributed training failure modes,
-their root causes, and how this repository mitigates them.
+This is a practical summary of real distributed training problems I’m aware of, why they happen, and how this repository handles them. These are not theoretical edge cases. They are common failure modes in real-world DDP setups.
 
-------------------------------------------------------------
-1) Deadlock / Hang (Mismatched Collectives)
-------------------------------------------------------------
+1) Deadlock or Training Hang
 
-Symptom:
-- Training freezes with no explicit error.
-- Typically occurs during backward pass or metric synchronization.
+What it looks like
+Training freezes with no error. It often happens during backward or when synchronizing metrics.
 
-Root Causes:
-- One rank enters an all-reduce or barrier while another rank skips it.
-- Conditional logic causes only rank 0 to execute a collective.
-- Divergent control flow across ranks.
+Why it happens
+One rank enters a collective operation such as all-reduce while another rank does not. Conditional logic can cause different execution paths across ranks. Even a small mismatch in collective order can cause a full hang.
 
-Mitigations:
-- Ensure all ranks execute collectives in identical order.
-- In this repo:
-  - reduce_mean() is called on all ranks (safe collective usage).
-  - File I/O is restricted to rank 0 and does not involve collectives.
-- Enable debugging when needed:
-  - TORCH_DISTRIBUTED_DEBUG=DETAIL
-- Add timeouts during initialization in multi-node setups.
+What I do in this repo
+All ranks call collectives in the same order.
+reduce_mean() runs on every rank.
+File I/O is restricted to rank 0 and does not involve collectives.
+If needed, I enable TORCH_DISTRIBUTED_DEBUG=DETAIL to trace issues.
 
-Why this matters:
-Deadlocks are silent failures. The only prevention is strict collective symmetry.
+Why this matters
+Deadlocks are silent failures. The only reliable prevention is strict symmetry across ranks.
 
-------------------------------------------------------------
-2) Incorrect Shuffling / Data Duplication (DistributedSampler Misuse)
-------------------------------------------------------------
+2) Incorrect Data Sharding or Shuffling
 
-Symptom:
-- Convergence differs from single-process training.
-- Model appears unstable or underperforms unexpectedly.
-- Effective data coverage per epoch is incorrect.
+What it looks like
+Model convergence differs from single-process training.
+Scaling results do not make sense.
+Training appears unstable without obvious code errors.
 
-Root Causes:
-- Not using DistributedSampler when running DDP.
-- Forgetting sampler.set_epoch(epoch), causing repeated shard order each epoch.
-- Uneven dataset partitioning across ranks.
+Why it happens
+DistributedSampler is not used.
+sampler.set_epoch(epoch) is forgotten, so shuffle order repeats each epoch.
+Dataset partitioning is uneven across ranks.
 
-Mitigations:
-- Always use DistributedSampler in distributed mode.
-- Call sampler.set_epoch(epoch) every epoch (implemented in this repo).
-- Validate per-rank batch counts during debugging.
+What I do in this repo
+DistributedSampler is always used in distributed mode.
+sampler.set_epoch(epoch) is called every epoch.
+Per-rank batch counts can be inspected during debugging.
 
-Why this matters:
-Incorrect sharding silently corrupts the training signal and invalidates scaling comparisons.
+Why this matters
+Incorrect sharding does not crash training. It silently corrupts the learning signal and invalidates scaling comparisons.
 
-------------------------------------------------------------
-3) Gradient Accumulation Bugs (Incorrect Scaling or Step Cadence)
-------------------------------------------------------------
+3) Gradient Accumulation Errors
 
-Symptom:
-- Loss explodes when accum_steps > 1.
-- Training slows significantly or diverges.
-- Scaled runs behave differently than baseline.
+What it looks like
+Loss explodes when accum_steps > 1.
+Scaled runs behave differently from baseline.
+Training diverges or slows unexpectedly.
 
-Root Causes:
-- Not dividing loss by accum_steps before backward().
-- Calling optimizer.step() every microbatch instead of every N microbatches.
-- Forgetting zero_grad() at correct cadence.
-- Logging effective batch size incorrectly.
+Why it happens
+Loss is not divided by accum_steps before backward().
+optimizer.step() is called every microbatch instead of every N steps.
+zero_grad() is called at the wrong cadence.
 
-Mitigations:
-- Divide loss by accum_steps before .backward().
-- Call optimizer.step() and zero_grad() only every accum_steps.
-- Log effective_batch_size explicitly.
-- Compare baseline (world_size=1, accum=1) against scaled runs.
+What I do in this repo
+Loss is divided by accum_steps before backward().
+optimizer.step() and zero_grad() are only called every accum_steps.
+Effective batch size is logged.
+Scaled runs are compared against a baseline configuration of world_size=1 and accum=1.
 
-Why this matters:
-Incorrect accumulation changes optimization dynamics and invalidates reproducibility.
+Why this matters
+Incorrect accumulation changes optimization dynamics and breaks reproducibility.
 
-------------------------------------------------------------
-4) NCCL / Process Group Initialization Failures
-------------------------------------------------------------
+4) NCCL or Process Group Initialization Failure
 
-Symptom:
-- NCCL timeouts
-- Connection errors
-- Process group initialization failure
-- Hanging before first training step
+What it looks like
+NCCL timeouts.
+Connection errors.
+Training never reaches the first step.
 
-Root Causes:
-- Driver / CUDA / PyTorch build mismatch
-- Incorrect network interface selection
-- Firewall or networking issues
-- Mixed NCCL versions
+Why it happens
+CUDA and PyTorch build mismatch.
+Incorrect network interface selection.
+Firewall or networking issues.
+NCCL version mismatch.
 
-Mitigations:
-- Start locally with:
-  torchrun --standalone
-- Verify CUDA version matches PyTorch build.
-- Enable debug flags:
-  - NCCL_DEBUG=INFO
-  - NCCL_SOCKET_IFNAME=<interface> (if needed)
-- Test minimal DDP script before scaling model.
+What I do in this repo
+Start with torchrun --standalone for local validation.
+Ensure CUDA version matches the PyTorch build.
+Use NCCL_DEBUG=INFO when debugging.
+Test a minimal DDP script before scaling the full model.
 
-Why this matters:
-Environment instability can look like model failure when it is infrastructure failure.
+Why this matters
+Infrastructure instability can look like a model failure. Separating environment issues from training logic is critical for debugging.
 
-------------------------------------------------------------
-5) Out-of-Memory at Scale
-------------------------------------------------------------
+5) Out of Memory at Scale
 
-Symptom:
-- OOM occurs only when increasing world_size or batch_size.
-- Runs succeed single-GPU but fail distributed.
+What it looks like
+Training works on a single GPU but fails when increasing batch size or world_size.
 
-Root Causes:
-- Per-rank batch size too large.
-- Activations dominate memory footprint.
-- Optimizer state too large for model size.
-- Fragmentation under high allocation pressure.
+Why it happens
+Per-rank batch size is too large.
+Activation memory dominates.
+Optimizer state consumes excessive memory.
+Fragmentation under high allocation pressure.
 
-Mitigations:
-- Reduce per-rank batch size and increase accum_steps.
-- Enable activation checkpointing for deep models.
-- Move from DDP → FSDP when parameter/optimizer memory dominates.
-- Monitor peak allocated and reserved memory.
+What I do in this repo
+Reduce per-rank batch size and increase accum_steps.
+Use activation checkpointing if necessary.
+Consider FSDP if parameter or optimizer memory dominates.
+Monitor peak allocated memory.
 
-Why this matters:
-Memory scaling failure is predictable. Logging and measuring early prevents reactive firefighting.
+Why this matters
+Memory scaling behavior is predictable if measured early. Proactive logging prevents reactive firefighting.
 
-------------------------------------------------------------
-Reviewer Note
-------------------------------------------------------------
+Conclusion
 
-Each failure mode above represents a real-world distributed training issue.
-Mitigations in this repository are intentional and logged to support:
-
-- Reproducibility
-- Scaling correctness
-- Debuggability
-- Clear separation of infrastructure vs optimization failure
+These failure modes represent realistic distributed training risks. The mitigations implemented in this repository support reproducibility, scaling correctness, and debuggability, while maintaining a clear separation between infrastructure failures and optimization issues.
